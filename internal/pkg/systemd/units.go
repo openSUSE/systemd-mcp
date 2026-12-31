@@ -415,15 +415,7 @@ func (conn *Connection) CheckForRestartReloadRunning(ctx context.Context, req *m
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
 				&mcp.TextContent{
-					Text: hostMessage(host, "Reload or restart still in progress."),
-				},
-			},
-		}, nil, nil
-	default:
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				&mcp.TextContent{
-					Text: hostMessage(host, "Finished"),
+					Text: hostMessage(host, "UNKNOWN: no restart or reload result observed."),
 				},
 			},
 		}, nil, nil
@@ -572,6 +564,10 @@ func (conn *Connection) ChangeUnitState(ctx context.Context, req *mcp.CallToolRe
 			return nil, nil, err
 		}
 
+		timeout := time.Duration(params.TimeOut) * time.Second
+		if params.TimeOut == 0 {
+			timeout = 30 * time.Second
+		}
 		select {
 		case result := <-ch:
 			return &mcp.CallToolResult{
@@ -581,19 +577,11 @@ func (conn *Connection) ChangeUnitState(ctx context.Context, req *mcp.CallToolRe
 					},
 				},
 			}, nil, nil
-		case <-time.After(3 * time.Second):
+		case <-time.After(timeout):
 			return &mcp.CallToolResult{
 				Content: []mcp.Content{
 					&mcp.TextContent{
-						Text: hostMessage(host, "Reload or restart still in progress."),
-					},
-				},
-			}, nil, nil
-		default:
-			return &mcp.CallToolResult{
-				Content: []mcp.Content{
-					&mcp.TextContent{
-						Text: hostMessage(host, "Finished"),
+						Text: hostMessage(host, fmt.Sprintf("UNKNOWN: no job result observed within %s.", timeout)),
 					},
 				},
 			}, nil, nil
