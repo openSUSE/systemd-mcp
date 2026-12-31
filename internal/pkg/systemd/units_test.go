@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/alpkeskin/gotoon"
 	"github.com/coreos/go-systemd/v22/dbus"
@@ -20,10 +21,10 @@ type mockDbusConnection struct {
 	listUnitsByPatterns func(patterns []string, states []string) ([]dbus.UnitStatus, error)
 	listUnitFiles       func() ([]dbus.UnitFile, error)
 	getAllProperties    func(unitName string) (map[string]interface{}, error)
-	startUnit           func(name string, mode string) (int, error)
-	stopUnit            func(name string, mode string) (int, error)
-	restartUnit         func(name string, mode string) (int, error)
-	reloadOrRestartUnit func(name string, mode string) (int, error)
+	startUnit           func(name string, mode string, ch chan<- string) (int, error)
+	stopUnit            func(name string, mode string, ch chan<- string) (int, error)
+	restartUnit         func(name string, mode string, ch chan<- string) (int, error)
+	reloadOrRestartUnit func(name string, mode string, ch chan<- string) (int, error)
 	killUnit            func(name string, signal int32)
 	enableUnitFiles     func(files []string, runtime bool, force bool) (bool, []dbus.EnableUnitFileChange, error)
 	disableUnitFiles    func(files []string, runtime bool) ([]dbus.DisableUnitFileChange, error)
@@ -54,28 +55,28 @@ func (m *mockDbusConnection) GetAllPropertiesContext(ctx context.Context, unitNa
 
 func (m *mockDbusConnection) StartUnitContext(ctx context.Context, name string, mode string, ch chan<- string) (int, error) {
 	if m.startUnit != nil {
-		return m.startUnit(name, mode)
+		return m.startUnit(name, mode, ch)
 	}
 	return 0, nil
 }
 
 func (m *mockDbusConnection) StopUnitContext(ctx context.Context, name string, mode string, ch chan<- string) (int, error) {
 	if m.stopUnit != nil {
-		return m.stopUnit(name, mode)
+		return m.stopUnit(name, mode, ch)
 	}
 	return 0, nil
 }
 
 func (m *mockDbusConnection) RestartUnitContext(ctx context.Context, name string, mode string, ch chan<- string) (int, error) {
 	if m.restartUnit != nil {
-		return m.restartUnit(name, mode)
+		return m.restartUnit(name, mode, ch)
 	}
 	return 0, nil
 }
 
 func (m *mockDbusConnection) ReloadOrRestartUnitContext(ctx context.Context, name string, mode string, ch chan<- string) (int, error) {
 	if m.reloadOrRestartUnit != nil {
-		return m.reloadOrRestartUnit(name, mode)
+		return m.reloadOrRestartUnit(name, mode, ch)
 	}
 	return 0, nil
 }
@@ -365,7 +366,6 @@ func TestListUnitFiles(t *testing.T) {
 	}
 }
 
-
 func TestChangeUnitState(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -380,13 +380,14 @@ func TestChangeUnitState(t *testing.T) {
 				Action: "start",
 			},
 			mockDbus: &mockDbusConnection{
-				startUnit: func(name string, mode string) (int, error) {
+				startUnit: func(name string, mode string, ch chan<- string) (int, error) {
 					if name != "test.service" {
 						return 0, fmt.Errorf("wrong name")
 					}
 					if mode != "replace" {
 						return 0, fmt.Errorf("wrong mode")
 					}
+					ch <- "done"
 					return 0, nil
 				},
 			},
@@ -399,10 +400,11 @@ func TestChangeUnitState(t *testing.T) {
 				Action: "restart_force",
 			},
 			mockDbus: &mockDbusConnection{
-				restartUnit: func(name string, mode string) (int, error) {
+				restartUnit: func(name string, mode string, ch chan<- string) (int, error) {
 					if name != "test.service" {
 						return 0, fmt.Errorf("wrong name")
 					}
+					ch <- "done"
 					return 0, nil
 				},
 			},
@@ -416,7 +418,8 @@ func TestChangeUnitState(t *testing.T) {
 				Action: "reload",
 			},
 			mockDbus: &mockDbusConnection{
-				reloadOrRestartUnit: func(name string, mode string) (int, error) {
+				reloadOrRestartUnit: func(name string, mode string, ch chan<- string) (int, error) {
+					ch <- "done"
 					return 0, nil
 				},
 			},
@@ -450,8 +453,8 @@ func TestChangeUnitState(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			auth, _ := auth_pkg.NewNoAuth(true, true)
 			conn := &Connection{
-				dbus: tt.mockDbus,
-				auth: auth,
+				dbus:     tt.mockDbus,
+				auth:     auth,
 				rchannel: make(chan string, 10),
 			}
 
@@ -461,4 +464,71 @@ func TestChangeUnitState(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestChangeUnitStateWaitsForJobResult(t *testing.T) {
+	auth, _ := auth_pkg.NewNoAuth(true, true)
+	conn := &Connection{
+		dbus: &mockDbusConnection{
+			startUnit: func(name string, mode string, ch chan<- string) (int, error) {
+				go func() {
+					time.Sleep(50 * time.Millisecond)
+					ch <- "failed"
+				}()
+				return 1, nil
+			},
+		},
+		auth:     auth,
+		rchannel: make(chan string, 1),
+	}
+	res, _, err := conn.ChangeUnitState(context.Background(), nil, &ChangeUnitStateParams{
+		Name:    "regression.service",
+		Action:  "start",
+		TimeOut: 1,
+	})
+	if err != nil {
+		t.Fatalf("ChangeUnitState() error = %v", err)
+	}
+	text := res.Content[0].(*mcp.TextContent).Text
+	assert.Contains(t, text, "failed")
+	assert.NotContains(t, text, "Finished")
+}
+
+func TestChangeUnitStateTimeoutReportsUnknown(t *testing.T) {
+	auth, _ := auth_pkg.NewNoAuth(true, true)
+	conn := &Connection{
+		dbus: &mockDbusConnection{
+			startUnit: func(name string, mode string, ch chan<- string) (int, error) {
+				return 1, nil
+			},
+		},
+		auth:     auth,
+		rchannel: make(chan string, 1),
+	}
+	res, _, err := conn.ChangeUnitState(context.Background(), nil, &ChangeUnitStateParams{
+		Name:    "regression.service",
+		Action:  "start",
+		TimeOut: 1,
+	})
+	if err != nil {
+		t.Fatalf("ChangeUnitState() error = %v", err)
+	}
+	text := res.Content[0].(*mcp.TextContent).Text
+	assert.Contains(t, text, "UNKNOWN")
+	assert.NotContains(t, text, "Finished")
+}
+
+func TestCheckForRestartReloadRunningNoResultIsUnknown(t *testing.T) {
+	auth, _ := auth_pkg.NewNoAuth(true, true)
+	conn := &Connection{
+		auth:     auth,
+		rchannel: make(chan string, 1),
+	}
+	res, _, err := conn.CheckForRestartReloadRunning(context.Background(), nil, &RestartReloadParams{})
+	if err != nil {
+		t.Fatalf("CheckForRestartReloadRunning() error = %v", err)
+	}
+	text := res.Content[0].(*mcp.TextContent).Text
+	assert.Contains(t, text, "UNKNOWN")
+	assert.NotContains(t, text, "Finished")
 }
